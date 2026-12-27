@@ -44,6 +44,8 @@ func NewHTTPProxy(target string) (*httputil.ReverseProxy, error) {
 
 	reverseProxy := &httputil.ReverseProxy{
 
+		Transport: sharedTransport,
+
 		Rewrite: func(request *httputil.ProxyRequest) {
 
 			request.SetURL(backendURL)
