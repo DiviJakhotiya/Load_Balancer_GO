@@ -5,6 +5,7 @@ package backend
 import (
 	"fmt"
 	"loadbalancer/internal/proxy"
+	"loadbalancer/internal/resilience"
 	"net/http"
 	"net/http/httputil"
 	"sync"
@@ -22,6 +23,8 @@ type Backend struct {
 	passiveUntil   atomic.Pointer[time.Time]
 	StateMu        sync.Mutex
 	state          State // to make the check and use atomic, or to be more specific make it execute under the same critical section
+	breaker        *resilience.CircuitBreaker
+	bulkhead       *resilience.Bulkhead
 }
 
 func New(address string, weight int) (*Backend, error) {

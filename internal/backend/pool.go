@@ -11,21 +11,25 @@ type Pool struct {
 	backends []*Backend //all the backend servers in the pool,
 }
 
-
-//Creating new pool
+// Creating new pool
 func NewPool() *Pool {
 	return &Pool{
 		backends: make([]*Backend, 0),
 	}
 }
 
-//Adding a backend to the Pool
+// Adding a backend to the Pool
 func (p *Pool) Add(b *Backend) error { //Add Action belongs to the(method pool)
 	if b == nil {
 		return fmt.Errorf("cannot add a nil backend")
 	}
 	if b.address == "" || b.reverseProxy == nil {
 		return fmt.Errorf("backend is not initialized")
+	}
+	// Admission assumes a breaker and bulkhead; enforce it at the only entry
+	// point into the serving path.
+	if b.breaker == nil || b.bulkhead == nil {
+		return fmt.Errorf("backend %s has no resilience configured", b.address)
 	}
 	p.mu.Lock()
 	//Release the lock whenever the function returns
@@ -61,7 +65,7 @@ func (p *Pool) Remove(address string) (*Backend, bool) {
 	return nil, false
 }
 
-//Finding an existing Pool
+// Finding an existing Pool
 func (p *Pool) Find(address string) (*Backend, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -75,35 +79,31 @@ func (p *Pool) Find(address string) (*Backend, bool) {
 
 //retrieving backend snap
 
-func(p *Pool) Snapshot() []*Backend {
+func (p *Pool) Snapshot() []*Backend {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	snapshot := make([]*Backend , len(p.backends))
+	snapshot := make([]*Backend, len(p.backends))
 	copy(snapshot, p.backends)
 	return snapshot
 }
 
+//retrieving backends that can currently admit a request (advisory: admission
+//re-validates, so a backend may still refuse by the time it is selected)
 
-//retriveiing active backends
-
-func(p *Pool) HealthyBackends() []*Backend {
+func (p *Pool) EligibleBackends() []*Backend {
 	snapshot := p.Snapshot()
-	healthy := snapshot[:0]
+	eligible := snapshot[:0]
 	for _, b := range snapshot {
-		if b.IsHealthy() {//atomic in nature not interuppted by context switches etc.
-			healthy = append(healthy, b)
-		} 
-
+		if b.IsEligible() {
+			eligible = append(eligible, b)
+		}
 	}
-	for i:= len(healthy)l i < len(snapshot); i++ {
-		snapshot[i] = nil
-	}
+	clear(snapshot[len(eligible):])
 
-	return healthy
+	return eligible
 }
 
-
-//helper function Bckaned legnth(count of backends in Pool)
+// helper function Bckaned legnth(count of backends in Pool)
 func (p *Pool) Len() int {
 
 	p.mu.RLock()
