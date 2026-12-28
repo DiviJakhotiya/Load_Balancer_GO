@@ -3,6 +3,8 @@ package health
 import (
 	"fmt"
 	"loadbalancer/internal/backend"
+	"log"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -43,4 +45,53 @@ func NewPassiveMonitor(
 		backend: b,
 		config:  config,
 	}, nil
+}
+func isFailure(statusCode int, err error) bool {
+	if err != nil {
+		return true
+	}
+	switch statusCode {
+	case http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSuccess(statusCode int, err error) bool {
+	if err != nil {
+		return false
+	}
+	return statusCode >= 200 && statusCode < 400
+}
+
+func (m *PassiveMonitor) Observe(
+	statusCode int,
+	err error,
+) {
+	failed := isFailure(statusCode, err)
+	succeeded := isSuccess(statusCode, err)
+
+	if !failed && !succeeded {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.backend.IsPassivelyEjected() {
+		return
+	}
+	if succeeded {
+		m.failures = 0
+		return
+	}
+	m.failures++
+	if m.failures < m.config.FailureThreshold {
+		return
+	}
+	m.backend.EjectFor(m.config.Cooldown)
+	log.Printf("[Passive Health] Backend %s ejected %s after %d failures", m.backend.Address(), m.config.Cooldown, m.failures)
+	m.failures = 0
 }
