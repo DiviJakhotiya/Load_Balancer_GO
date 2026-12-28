@@ -7,6 +7,7 @@ import (
 	"loadbalancer/internal/proxy"
 	"net/http"
 	"net/http/httputil"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -19,6 +20,8 @@ type Backend struct {
 	healthy        atomic.Bool //healthcheck
 	activeRequests atomic.Int64
 	passiveUntil   atomic.Pointer[time.Time]
+	StateMu        sync.Mutex
+	state          State // to make the check and use atomic, or to be more specific make it execute under the same critical section
 }
 
 func New(address string, weight int) (*Backend, error) {
@@ -42,6 +45,7 @@ func New(address string, weight int) (*Backend, error) {
 		address:      address,
 		weight:       weight,
 		reverseProxy: reverseProxy,
+		state:        StateInitializing,
 	}
 	b.healthy.Store(true)
 	b.activeRequests.Store(0)
@@ -61,46 +65,29 @@ func (b *Backend) Weight() int {
 func (b *Backend) IsHealthy() bool {
 	return b.healthy.Load()
 }
-func (b *Backend) SetHealthy(healthy bool) {
-	b.healthy.Store(healthy)
-}
-func (b *Backend) ActiveRequests() int64 {
-	return b.activeRequests.Load()
-}
+
+// func (b *Backend) SetHealthy(healthy bool) {
+// 	b.healthy.Store(healthy)
+// }
+// ServeHTTP admits and forwards an incoming HTTP request.
+
 func (b *Backend) ServeHTTP(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	// Atomically increment the active request counter.
-	// Multiple requests may start concurrently.
-	// Using Add(1) prevents lost updates.
-	b.activeRequests.Add(1)
+	if !b.tryAcquire() {
 
-	// Schedule a decrement when this function exits.
-	//
-	// defer ensures that the active request counter is
-	// decremented whether the proxy succeeds, returns
-	// after an error, or unwinds due to a panic.
-	//
-	// Without defer, requests that exit unexpectedly
-	// could leave the counter permanently inflated.
-	defer b.activeRequests.Add(-1)
-
-	// Delegate the actual HTTP forwarding operation
-	// to our existing reverse proxy.
-	//
-	// The reverse proxy handles:
-	// - Request rewriting
-	// - Forwarding headers
-	// - Upstream communication
-	// - Response forwarding
-	// - Upstream error handling
+		http.Error(w, "Backend unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer b.release()
 	b.reverseProxy.ServeHTTP(w, r)
 }
-func (b *Backend) EjectFor(duration time.Duration) {
-	deadline := time.Now().Add(duration)
-	b.passiveUntil.Store(&deadline)
-}
+
+// func (b *Backend) EjectFor(duration time.Duration) {
+// 	deadline := time.Now().Add(duration)
+// 	b.passiveUntil.Store(&deadline)
+// }
 
 func (b *Backend) IsPassivelyEjected() bool {
 	deadline := b.passiveUntil.Load()
@@ -110,9 +97,9 @@ func (b *Backend) IsPassivelyEjected() bool {
 	return time.Now().Before(*deadline)
 }
 
-func (b *Backend) IsEligible() bool {
-	return b.IsHealthy() && !b.IsPassivelyEjected()
-}
+// func (b *Backend) IsEligible() bool {
+// 	return b.IsHealthy() && !b.IsPassivelyEjected()
+// }
 
 func (b *Backend) SetOutcomeObserver(
 	observer func(statusCode int, err error),
