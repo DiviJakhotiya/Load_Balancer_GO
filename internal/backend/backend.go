@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"sync/atomic"
+	"time"
 )
 
 type Backend struct {
@@ -17,6 +18,7 @@ type Backend struct {
 	// From OS pov very interesting these are atomic Booleans unaffected by context switches, like atomic checkes for threads
 	healthy        atomic.Bool //healthcheck
 	activeRequests atomic.Int64
+	passiveUntil   atomic.Pointer[time.Time]
 }
 
 func New(address string, weight int) (*Backend, error) {
@@ -94,4 +96,70 @@ func (b *Backend) ServeHTTP(
 	// - Response forwarding
 	// - Upstream error handling
 	b.reverseProxy.ServeHTTP(w, r)
+}
+func (b *Backend) EjectFor(duration time.Duration) {
+	deadline := time.Now().Add(duration)
+	b.passiveUntil.Store(&deadline)
+}
+
+func (b *Backend) IsPassivelyEjected() bool {
+	deadline := b.passiveUntil.Load()
+	if deadline == nil {
+		return false
+	}
+	return time.Now().Before(*deadline)
+}
+
+func (b *Backend) IsEligible() bool {
+	return b.IsHealthy() && !b.IsPassivelyEjected()
+}
+
+func (b *Backend) SetOutcomeObserver(
+	observer func(statusCode int, err error),
+) {
+
+	if observer == nil {
+		return
+	}
+
+	previousModifyResponse := b.reverseProxy.ModifyResponse
+
+	b.reverseProxy.ModifyResponse = func(
+		response *http.Response,
+	) error {
+		if previousModifyResponse != nil {
+
+			if err := previousModifyResponse(response); err != nil {
+				return err
+			}
+		}
+
+		observer(response.StatusCode, nil)
+
+		return nil
+	}
+	previousErrorHandler := b.reverseProxy.ErrorHandler
+
+	b.reverseProxy.ErrorHandler = func(
+		w http.ResponseWriter,
+		r *http.Request,
+		err error,
+	) {
+
+		if r.Context().Err() == nil {
+			observer(0, err)
+		}
+		if previousErrorHandler != nil {
+
+			previousErrorHandler(w, r, err)
+
+			return
+		}
+
+		http.Error(
+			w,
+			"Bad Gateway",
+			http.StatusBadGateway,
+		)
+	}
 }
